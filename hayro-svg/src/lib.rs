@@ -44,6 +44,7 @@ pub use hayro_interpret::hayro_syntax;
 mod clip;
 mod glyph;
 pub(crate) mod image;
+mod jpeg;
 mod mask;
 pub(crate) mod paint;
 mod path;
@@ -339,14 +340,21 @@ impl<'a> Device<'a> for SvgRenderer<'a> {
                     );
                 }
                 Image::Raster(raster) => {
-                    raster.with_rgba(
-                        |image, alpha| {
-                            let (sx, sy) = image.scale_factors();
-                            transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
-                            Self::draw_rgba_image(r, image, transform, alpha);
-                        },
-                        None,
-                    );
+                    // A plain JPEG is written as it is (no decoding and re-encoding as PNG), which
+                    // keeps the SVG about as small as the PDF. The alpha of an image with a soft
+                    // mask is written as an image mask, like the other images with an alpha channel.
+                    if let Some(jpeg) = jpeg::passthrough(&raster) {
+                        Self::draw_jpeg_image(r, &raster, jpeg, transform);
+                    } else {
+                        raster.with_rgba(
+                            |image, alpha| {
+                                let (sx, sy) = image.scale_factors();
+                                transform *= Affine::scale_non_uniform(sx as f64, sy as f64);
+                                Self::draw_rgba_image(r, image, transform, alpha);
+                            },
+                            None,
+                        );
+                    }
                 }
             }
         });

@@ -1,9 +1,11 @@
 use crate::Id;
 use crate::SvgRenderer;
+use crate::jpeg::Jpeg;
 use crate::mask::{ImageLuminanceMask, MaskKind};
 use base64::Engine;
+use hayro_interpret::hayro_syntax::object::dict::keys::{I, INTERPOLATE, MASK, SMASK};
 use hayro_interpret::{
-    BlendMode, Device, DrawMode, DrawProps, FillRule, ImageData, LumaData, Paint,
+    BlendMode, Device, DrawMode, DrawProps, FillRule, ImageData, LumaData, Paint, RasterImage,
 };
 use image::{DynamicImage, ImageBuffer, ImageFormat};
 use kurbo::{Affine, Rect, Shape};
@@ -154,22 +156,91 @@ impl<'a> SvgRenderer<'a> {
         id: Option<Id>,
         transform: Affine,
     ) {
-        let scaling = if interpolate { "smooth" } else { "pixelated" };
-
         let base64 = to_base64(image);
+        self.write_image_href(
+            &base64,
+            image.width(),
+            image.height(),
+            interpolate,
+            id,
+            transform,
+        );
+    }
+
+    fn write_image_href(
+        &mut self,
+        href: &str,
+        width: u32,
+        height: u32,
+        interpolate: bool,
+        id: Option<Id>,
+        transform: Affine,
+    ) {
+        let scaling = if interpolate { "smooth" } else { "pixelated" };
 
         self.xml.start_element("image");
         if let Some(id) = id {
             self.xml.write_attribute("id", &id);
         }
         self.write_transform(transform);
-        self.xml.write_attribute("xlink:href", &base64);
-        self.xml.write_attribute("width", &image.width());
-        self.xml.write_attribute("height", &image.height());
+        self.xml.write_attribute("xlink:href", href);
+        self.xml.write_attribute("width", &width);
+        self.xml.write_attribute("height", &height);
         self.xml.write_attribute("preserveAspectRatio", "none");
         self.xml
             .write_attribute("style", &format_args!("image-rendering: {scaling}"));
         self.xml.end_element();
+    }
+
+    /// Write a JPEG image with its original bytes. If the PDF image has a soft mask (or a mask
+    /// image), the alpha is written as a luminance mask around the image.
+    pub(crate) fn draw_jpeg_image(
+        &mut self,
+        raster: &RasterImage<'_>,
+        jpeg: Jpeg,
+        transform: Affine,
+    ) {
+        let (width, height) = (raster.width(), raster.height());
+        let dict = raster.stream().dict();
+        let interpolate = dict
+            .get::<bool>(INTERPOLATE)
+            .or_else(|| dict.get::<bool>(I))
+            .unwrap_or(false);
+
+        let mut href = String::from("data:image/jpeg;base64,");
+        base64::engine::general_purpose::STANDARD.encode_string(&jpeg.data, &mut href);
+
+        // The alpha comes from the decoder, which knows how to read the soft mask.
+        let mut alpha: Option<LumaData> = None;
+        if dict.contains_key(SMASK) || dict.contains_key(MASK) {
+            raster.with_rgba(|_, a| alpha = a, None);
+        }
+
+        match alpha {
+            Some(alpha) if alpha.width > 0 && alpha.height > 0 => {
+                let mask_image = DynamicImage::ImageLuma8(
+                    ImageBuffer::from_raw(alpha.width, alpha.height, alpha.data).unwrap(),
+                );
+                let mask = ImageLuminanceMask {
+                    image: mask_image,
+                    transform: transform
+                        * Affine::scale_non_uniform(
+                            width as f64 / alpha.width as f64,
+                            height as f64 / alpha.height as f64,
+                        ),
+                    interpolate: alpha.interpolate,
+                };
+
+                self.push_transparency_group_inner(
+                    1.0,
+                    Some(MaskKind::Image(Arc::new(mask))),
+                    BlendMode::Normal,
+                );
+                self.write_image_href(&href, width, height, interpolate, None, transform);
+                self.pop_transparency_group();
+            }
+            _ => self.write_image_href(&href, width, height, interpolate, None, transform),
+        }
     }
 }
 
