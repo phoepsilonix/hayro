@@ -214,6 +214,51 @@ impl<'a> Stream<'a> {
         }))
     }
 
+    /// If the stream is a JPEG image, return the JPEG file (the data after all filters except the
+    /// final `DCTDecode`).
+    ///
+    /// This is the case when `DCTDecode` is the last filter and every filter before it is a plain
+    /// data filter (`ASCIIHexDecode`, `ASCII85Decode`, `LZWDecode`, `FlateDecode` or
+    /// `RunLengthDecode`), for example a JPEG that is stored inside a `FlateDecode` stream. The
+    /// image is not decoded, so a client can copy it as it is. Return `None` for any other
+    /// stream, for an external file, and if one of the data filters fails.
+    pub fn dct_data(&self) -> Option<Cow<'a, [u8]>> {
+        if matches!(
+            self.dict.get::<Object<'_>>(F),
+            Some(Object::String(_) | Object::Dict(_))
+        ) {
+            return None;
+        }
+
+        let FiltersAndParams { filters, params } = self.filters_and_params();
+        let (last, data_filters) = filters.split_last()?;
+
+        if *last != Filter::DctDecode
+            || !data_filters.iter().all(|f| {
+                matches!(
+                    f,
+                    Filter::AsciiHexDecode
+                        | Filter::Ascii85Decode
+                        | Filter::LzwDecode
+                        | Filter::FlateDecode
+                        | Filter::RunLengthDecode
+                )
+            })
+        {
+            return None;
+        }
+
+        let mut data = self.raw_data();
+        for (filter, params) in data_filters.iter().zip(params.iter()) {
+            let next = filter
+                .apply(&data, params, &ImageDecodeParams::default())
+                .ok()?;
+            data = Cow::Owned(next.data.into_owned());
+        }
+
+        Some(data)
+    }
+
     fn crypt_filter(&self) -> Option<Name<'a>> {
         let FiltersAndParams { filters, params } = self.filters_and_params();
 
@@ -416,6 +461,63 @@ mod tests {
             .unwrap();
 
         assert_eq!(stream.data, b"abcdefghij");
+    }
+
+    fn dct_data_of(dict_and_data: &[u8]) -> Option<Vec<u8>> {
+        let mut r = Reader::new(dict_and_data);
+        let stream = r
+            .read_indirect::<Stream<'_>>(&ReaderContext::dummy())
+            .unwrap();
+        stream.dct_data().map(|d| d.into_owned())
+    }
+
+    #[test]
+    fn dct_data_plain_and_wrapped() {
+        // A JPEG without any other filter.
+        assert_eq!(
+            dct_data_of(b"<< /Length 4 /Filter /DCTDecode >> stream\n\xFF\xD8\xFF\xD9\nendstream"),
+            Some(vec![0xFF, 0xD8, 0xFF, 0xD9])
+        );
+        // Wrapped in ASCIIHexDecode.
+        assert_eq!(
+            dct_data_of(b"<< /Length 9 /Filter [/AHx /DCT] >> stream\nFFD8FFD9>\nendstream"),
+            Some(vec![0xFF, 0xD8, 0xFF, 0xD9])
+        );
+        // Wrapped in FlateDecode (a stored zlib block with the text "hello").
+        let mut flate = b"<< /Length 17 /Filter [/FlateDecode /DCTDecode] >> stream\n".to_vec();
+        flate.extend_from_slice(&[
+            0x78, 0x01, 0x01, 0x05, 0x00, 0xFA, 0xFF, b'h', b'e', b'l', b'l', b'o', 0x06, 0x2C,
+            0x02, 0x15,
+        ]);
+        flate.extend_from_slice(b"\nendstream");
+        assert_eq!(dct_data_of(&flate), Some(b"hello".to_vec()));
+    }
+
+    #[test]
+    fn dct_data_rejects_other_streams() {
+        // No DCT.
+        assert_eq!(
+            dct_data_of(b"<< /Length 3 /Filter /FlateDecode >> stream\nabc\nendstream"),
+            None
+        );
+        assert_eq!(dct_data_of(b"<< /Length 3 >> stream\nabc\nendstream"), None);
+        // DCT is not the last filter.
+        assert_eq!(
+            dct_data_of(
+                b"<< /Length 3 /Filter [/DCTDecode /FlateDecode] >> stream\nabc\nendstream"
+            ),
+            None
+        );
+        // An image filter before DCT.
+        assert_eq!(
+            dct_data_of(b"<< /Length 3 /Filter [/CCF /DCT] >> stream\nabc\nendstream"),
+            None
+        );
+        // External file.
+        assert_eq!(
+            dct_data_of(b"<< /Length 3 /F (a.jpg) /Filter /DCT >> stream\nabc\nendstream"),
+            None
+        );
     }
 
     #[test]
