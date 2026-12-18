@@ -19,6 +19,7 @@ use kurbo::Vec2;
 use rustc_hash::FxHashMap;
 use std::collections::BTreeMap;
 use std::ops::Deref;
+use std::sync::OnceLock;
 
 #[derive(Debug)]
 pub(crate) struct Type0Font {
@@ -35,6 +36,8 @@ pub(crate) struct Type0Font {
     font_flags: Option<FontFlags>,
     fallback: bool,
     to_unicode_is_cid_indexed: bool,
+    /// Glyph ID to Unicode, taken from the embedded font program (built on first use).
+    glyph_unicode: OnceLock<FxHashMap<u32, char>>,
 }
 
 impl Type0Font {
@@ -142,6 +145,7 @@ impl Type0Font {
             font_flags,
             fallback,
             to_unicode_is_cid_indexed,
+            glyph_unicode: OnceLock::new(),
         })
     }
 
@@ -331,6 +335,11 @@ impl Type0Font {
     }
 
     pub(crate) fn char_code_to_unicode(&self, code: CharCode) -> Option<BfString> {
+        self.unicode_from_maps(code)
+            .or_else(|| self.unicode_from_font_program(code))
+    }
+
+    fn unicode_from_maps(&self, code: CharCode) -> Option<BfString> {
         let to_unicode = self.to_unicode.as_ref()?;
 
         if self.to_unicode_is_cid_indexed {
@@ -342,6 +351,23 @@ impl Type0Font {
             let value = (1..=4).find_map(|len| to_unicode.lookup_cid_code(code.value, len))?;
             char::from_u32(value).map(BfString::Char)
         })
+    }
+
+    /// Last resort for embedded TrueType-flavoured fonts: look the glyph up in the font's own
+    /// `cmap`. This covers `Identity-H` fonts without a `ToUnicode` map.
+    fn unicode_from_font_program(&self, code: CharCode) -> Option<BfString> {
+        if self.fallback || self.program.kind() != ProgramKind::Sfnt {
+            return None;
+        }
+        let cid = self.code_to_cid(code)?;
+        let glyph = self.cid_to_gid_map.map(u16::try_from(cid).ok()?);
+        if glyph == GlyphId::NOTDEF {
+            return None;
+        }
+        self.glyph_unicode
+            .get_or_init(|| self.program.glyph_to_unicode_map())
+            .get(&glyph.to_u32())
+            .map(|c| BfString::Char(*c))
     }
 }
 

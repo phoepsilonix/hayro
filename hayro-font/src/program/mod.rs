@@ -2,6 +2,7 @@ use crate::FontData;
 use crate::GlyphId;
 use crate::{HintingCache, UNITS_PER_EM};
 use kurbo::{Affine, BezPath};
+use rustc_hash::FxHashMap;
 use siphasher::sip128::{Hasher128, SipHasher13};
 use skrifa::font::Kind;
 use skrifa::raw::model::attribute::Style;
@@ -127,6 +128,35 @@ impl FontProgram {
             .charmap()
             .map_unicode(c)
             .map(GlyphId::from_skrifa)
+    }
+
+    /// Reverse of the font program's `cmap`: glyph ID to Unicode.
+    ///
+    /// Used to recover text from CID fonts that have neither a `ToUnicode` map nor a known
+    /// character collection. Private-use code points are skipped (they are typically symbolic
+    /// subset cmaps), and when several code points share a glyph the lowest one wins.
+    pub(crate) fn glyph_to_unicode_map(&self) -> FxHashMap<u32, char> {
+        let mut map: FxHashMap<u32, char> = FxHashMap::default();
+        let charmap = self.font().charmap();
+
+        for (code, glyph) in charmap.unicodes() {
+            let is_private_use = matches!(code, 0xE000..=0xF8FF | 0xF0000..=0x10FFFF);
+            let Some(c) = char::from_u32(code).filter(|_| !is_private_use) else {
+                continue;
+            };
+            let gid_u32 = glyph.to_u32();
+            if gid_u32 == 0 {
+                continue;
+            }
+            map.entry(gid_u32)
+                .and_modify(|old| {
+                    if c < *old {
+                        *old = c;
+                    }
+                })
+                .or_insert(c);
+        }
+        map
     }
 
     pub(crate) fn cmap_variant_glyph(&self, c: char, selector: char) -> Option<GlyphId> {
